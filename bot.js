@@ -1,88 +1,85 @@
-/**
- * @file bot.js
- * @description Telegram Bot для D&D 5e SRD с использованием вебхуков
- * @library node-telegram-bot-api
- */
-
 require('dotenv').config();
-const express = require('express');
 const TelegramBot = require('node-telegram-bot-api');
-const path = require('path');
+const { rollDice, keyboards } = require('./modules/dice'); // Импорт модуля
 
-// Импорт модулей
-const { fetchDnDResource, fetchDnDItemDetails } = require('./src/api/dnd5e');
-const { getMainKeyboard, getDiceKeyboard, getPaginationKeyboard } = require('./src/keyboards/main');
-const { handleStart, handleSpellSearch } = require('./src/handlers/commands');
-const { handleCallbackQuery } = require('./src/handlers/callbacks');
-
-// Конфигурация
 const TOKEN = process.env.BOT_TOKEN;
-const WEBHOOK_URL = process.env.WEBHOOK_URL;
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT) || 8443;
+const WEBHOOK_HOST = process.env.WEBHOOK_HOST;
 
-// Инициализация бота (без polling, т.к. используем вебхуки)
-const bot = new TelegramBot(TOKEN, { polling: false });
+// Простое хранение состояния (для продакшена использовать Redis)
+const userState = {};
 
-// Express-сервер для обработки вебхуков
-const app = express();
-app.use(express.json());
+// Инициализация бота
+const bot = new TelegramBot(TOKEN, { webHook: { port: PORT } });
 
-// Endpoint для вебхука Telegram
-app.post(`/webhook/${TOKEN}`, (req, res) => {
-    bot.processUpdate(req.body);
-    res.sendStatus(200);
+// Установка вебхука
+bot.setWebHook(`${WEBHOOK_HOST}/bot${TOKEN}`)
+  .then(() => console.log('✅ Webhook set'))
+  .catch(err => console.error('❌ Webhook error:', err));
+
+// --- Обработчики ---
+
+bot.onText(/\/start/, (msg) => {
+  bot.sendMessage(msg.chat.id, 'Привет! Выбери действие:', {
+    reply_markup: keyboards.main
+  });
 });
 
-// Health check
-app.get('/health', (req, res) => {
-    res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
-});
+bot.on('callback_query', async (cq) => {
+  const chatId = cq.message?.chat.id;
+  const msgId = cq.message?.message_id;
+  const data = cq.data;
+  
+  if (!chatId || !msgId) return;
 
-// ==================== ОБРАБОТЧИКИ СОБЫТИЙ ====================
+  // Инициализация стейта
+  if (!userState[chatId]) userState[chatId] = { step: 'idle' };
+  const state = userState[chatId];
 
-// Команда /start
-bot.onText(/\/start/, async (msg) => {
-    await handleStart(bot, msg);
-});
-
-// Команда /spell <название> — поиск заклинаний
-bot.onText(/\/spell\s+(.+)/, async (msg, match) => {
-    const query = match[1].trim();
-    await handleSpellSearch(bot, msg, query);
-});
-
-// Обработка callback_query (кнопки)
-bot.on('callback_query', async (callbackQuery) => {
-    await handleCallbackQuery(bot, callbackQuery, {
-        fetchDnDResource,
-        fetchDnDItemDetails
-    });
-});
-
-// ==================== ЗАПУСК СЕРВЕРА ====================
-
-async function startBot() {
-    try {
-        // Установка вебхука
-        await bot.setWebHook(`${WEBHOOK_URL}/webhook/${TOKEN}`);
-        console.log(`✓ Webhook установлен: ${WEBHOOK_URL}/webhook/${TOKEN}`);
-        
-        // Запуск Express-сервера
-        app.listen(PORT, () => {
-            console.log(`✓ Express-сервер запущен на порту ${PORT}`);
-            console.log(`✓ Бот готов к работе. Отправьте /start в чате с @${bot.options.username}`);
-        });
-    } catch (error) {
-        console.error('✗ Ошибка при запуске бота:', error);
-        process.exit(1);
+  try {
+    // 1. Старт выбора
+    if (data === 'start_dice') {
+      state.step = 'count';
+      await bot.editMessageText('🔢 Сколько кубиков?', {
+        chat_id: chatId, message_id: msgId, reply_markup: keyboards.count
+      });
+    } 
+    // 2. Выбор количества
+    else if (state.step === 'count') {
+      const match = data.match(/^count:(\d+)$/);
+      if (!match) throw new Error('Bad count data');
+      
+      state.count = parseInt(match[1]);
+      state.step = 'sides';
+      
+      await bot.editMessageText(`✅ ${state.count} кубиков.\n📐 Выбери грань:`, {
+        chat_id: chatId, message_id: msgId, reply_markup: keyboards.sides
+      });
+    } 
+    // 3. Финальный бросок
+    else if (state.step === 'sides') {
+      const match = data.match(/^sides:(\d+)$/);
+      if (!match) throw new Error('Bad sides data');
+      
+      const sides = parseInt(match[1]);
+      const results = rollDice(state.count, sides); // Вызов чистой функции
+      const sum = results.reduce((a, b) => a + b, 0);
+      
+      state.step = 'idle';
+      
+      await bot.editMessageText(`🎲 ${state.count}d${sides}:\n${results.join(', ')}\n📊 Сумма: ${sum}`, {
+        chat_id: chatId, message_id: msgId, reply_markup: keyboards.main
+      });
     }
-}
-
-startBot();
-
-// Graceful shutdown
-process.on('SIGINT', async () => {
-    console.log('\n⚠ Завершение работы...');
-    await bot.deleteWebHook();
-    process.exit(0);
+  } catch (err) {
+    // Игнорируем ошибки "message is not modified" (код 400)
+    if (err.response?.error_code !== 400) {
+      console.error('Error:', err);
+      bot.sendMessage(chatId, 'Произошла ошибка. Попробуйте /start');
+    }
+  } finally {
+    await bot.answerCallbackQuery(cq.id);
+  }
 });
+
+process.on('unhandledRejection', err => console.error('Unhandled:', err));
